@@ -1,4 +1,4 @@
-## Unreleased
+## [0.1.2] - 2026-12-16
 
 - Test Herdr metadata and notification delivery, including complete JSON output when delivery fails.
 - Test OpenSSH PTY resize and `SIGWINCH`, `SendEnv` filtering, and login-shell selection from `/etc/passwd`.
