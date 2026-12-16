@@ -1,3 +1,8 @@
+## Unreleased
+
+- Test Herdr metadata and notification delivery, including complete JSON output when delivery fails.
+- Test OpenSSH PTY resize and `SIGWINCH`, `SendEnv` filtering, and login-shell selection from `/etc/passwd`.
+
 ## [0.1.1] - 2026-12-16
 
 - Finish the SFTP channel with an exit status so OpenSSH `scp` transfers exit successfully.

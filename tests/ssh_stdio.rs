@@ -14,6 +14,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use rustix::{
+    fs::{Access, access},
+    process::{Pid, Signal, geteuid, kill_process},
+};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use support::Sandbox;
 
@@ -74,16 +79,17 @@ impl Fixture {
     }
 
     fn client(&self, program: &str, identity: &str, strict: bool) -> Command {
+        self.client_via(program, identity, strict, &agent_proxy())
+    }
+
+    fn client_via(&self, program: &str, identity: &str, strict: bool, proxy: &str) -> Command {
         let mut command = Command::new(program);
         self.agent_env(&mut command);
         command.args([
             "-F",
             "/dev/null",
             "-o",
-            &format!(
-                "ProxyCommand={} ssh-stdio",
-                shell_quote(env!("CARGO_BIN_EXE_sshpod-agent"))
-            ),
+            &format!("ProxyCommand={proxy}"),
             "-o",
             "UserKnownHostsFile=known_hosts",
             "-o",
@@ -127,6 +133,13 @@ fn available(command: &str, probe: &str) -> io::Result<bool> {
 
 fn shell_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+fn agent_proxy() -> String {
+    format!(
+        "{} ssh-stdio",
+        shell_quote(env!("CARGO_BIN_EXE_sshpod-agent"))
+    )
 }
 
 fn succeeded(output: &Output) -> Result<()> {
@@ -180,6 +193,90 @@ fn exec_and_persistent_host_key() -> Result<()> {
         .as_bytes()
     );
     assert_eq!(fs::read(&host_key)?, pem);
+    Ok(())
+}
+
+#[test]
+fn send_env_forwards_locale_and_protects_agent_environment() -> Result<()> {
+    let Some(fixture) = Fixture::new()? else {
+        return Ok(());
+    };
+    // Give the proxy its own environment so only SSH can forward the client values.
+    let proxy = format!(
+        "env -u LANG -u LC_TIME -u LD_PRELOAD SSHPOD_WORKSPACE_ID=ssh-test {}",
+        agent_proxy()
+    );
+    let output = fixture
+        .client_via("ssh", "authorized", false, &proxy)
+        .envs([
+            ("LANG", "C.UTF-8"),
+            ("LC_TIME", "C"),
+            ("LD_PRELOAD", "/tmp/evil.so"),
+            ("SSHPOD_WORKSPACE_ID", "spoofed"),
+        ])
+        .args([
+            "-o",
+            "LogLevel=ERROR",
+            "-o",
+            "SendEnv=LANG",
+            "-o",
+            "SendEnv=LC_TIME",
+            "-o",
+            "SendEnv=LD_PRELOAD",
+            "-o",
+            "SendEnv=SSHPOD_WORKSPACE_ID",
+            "-l",
+            &fixture.username,
+            DESTINATION,
+            r#"printf '%s\n' "$LANG" "$LC_TIME" "$LD_PRELOAD" "$SSHPOD_WORKSPACE_ID""#,
+        ])
+        .output()?;
+    succeeded(&output)?;
+    assert_eq!(output.stdout, b"C.UTF-8\nC\n\nssh-test\n");
+    Ok(())
+}
+
+#[test]
+fn unset_shell_uses_passwd_login_shell() -> Result<()> {
+    let Some(fixture) = Fixture::new()? else {
+        return Ok(());
+    };
+    let uid = geteuid().as_raw();
+    let passwd = fs::read_to_string("/etc/passwd")?;
+    let shell = passwd
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split(':');
+            let entry_uid = fields.nth(2)?.parse::<u32>().ok()?;
+            let shell = fields.nth(3)?;
+            (entry_uid == uid).then_some(shell)
+        })
+        .with_context(|| format!("missing /etc/passwd entry for UID {uid}"))?;
+    let path = Path::new(shell);
+    let expected = if path.is_absolute()
+        && !shell.chars().any(char::is_control)
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        && !matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("nologin" | "false")
+        )
+        && path.is_file()
+        && access(path, Access::EXEC_OK).is_ok()
+    {
+        shell
+    } else {
+        "/bin/sh"
+    };
+
+    let output = fixture
+        .ssh("authorized", false, &fixture.username)
+        .env_remove("SHELL")
+        .args([DESTINATION, r#"printf %s "$SHELL""#])
+        .output()?;
+    succeeded(&output)?;
+    assert_eq!(String::from_utf8(output.stdout)?, expected);
     Ok(())
 }
 
@@ -324,6 +421,68 @@ fn shell_pty_and_stdin_eof() -> Result<()> {
     let output = child.wait_with_output()?;
     assert_eq!(output.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&output.stdout).ends_with("login:-sh"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pty_window_resize_delivers_sigwinch() -> Result<()> {
+    let Some(fixture) = Fixture::new()? else {
+        return Ok(());
+    };
+    let (pty, pts) = pty_process::open()?;
+    pty.resize(pty_process::Size::new(24, 80))?;
+
+    // Wait on a reader so the shell can run its trap while the PTY is idle.
+    let script = r#"
+        stty size || exit 1
+        cat </dev/tty >/dev/null &
+        reader=$!
+        trap 'kill "$reader" 2>/dev/null; wait "$reader" 2>/dev/null' EXIT
+        trap 'stty size; exit "$?"' WINCH
+        printf '%s\n' ready
+        wait "$reader"
+        exit 1
+    "#;
+    let mut command = fixture.ssh("authorized", false, &fixture.username);
+    command
+        .args(["-tt", DESTINATION, script])
+        .env("TERM", "xterm-256color");
+    let mut child = pty_process::Command::from(tokio::process::Command::from(command))
+        .kill_on_drop(true)
+        .spawn(pts)?;
+    let result = tokio::time::timeout(TIMEOUT, async {
+        let mut output = tokio::io::BufReader::new(pty);
+        expect_pty_line(&mut output, "24 80").await?;
+        expect_pty_line(&mut output, "ready").await?;
+
+        let pid = child.id().context("missing SSH client PID")?;
+        let pid = Pid::from_raw(i32::try_from(pid)?).context("invalid SSH client PID")?;
+        output.get_ref().resize(pty_process::Size::new(40, 120))?;
+        kill_process(pid, Signal::WINCH)?;
+
+        expect_pty_line(&mut output, "40 120").await?;
+        let status = child.wait().await?;
+        ensure!(status.success(), "SSH client exited with {status}");
+        Ok(())
+    })
+    .await;
+
+    if !matches!(&result, Ok(Ok(()))) {
+        tokio::time::timeout(TIMEOUT, child.kill())
+            .await
+            .context("timed out reaping SSH client")?
+            .context("killing and reaping SSH client")?;
+    }
+    result.context("timed out waiting for SSH PTY resize and exit")?
+}
+
+async fn expect_pty_line(output: &mut (impl AsyncBufRead + Unpin), expected: &str) -> Result<()> {
+    let mut line = String::new();
+    output.read_line(&mut line).await?;
+    ensure!(
+        line.trim_end_matches(['\r', '\n']) == expected,
+        "expected PTY line {expected:?}, got {line:?}"
+    );
     Ok(())
 }
 

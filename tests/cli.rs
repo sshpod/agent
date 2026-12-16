@@ -21,6 +21,8 @@ use rustix::{
     process::{Pid, Signal, kill_process, test_kill_process},
 };
 
+#[cfg(unix)]
+use anyhow::{Context, bail};
 use anyhow::{Result, ensure};
 use serde_json::Value;
 
@@ -44,12 +46,17 @@ fn workspace_command(mut command: Command, sandbox: &Sandbox) -> Command {
 }
 
 fn json_output(output: &Output) -> Result<Value> {
+    let json = versioned_output(output)?;
+    assert_eq!(output.stderr.as_slice(), b"");
+    Ok(json)
+}
+
+fn versioned_output(output: &Output) -> Result<Value> {
     ensure!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stderr.as_slice(), b"");
     let json: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(
         json.pointer("/schema_version").and_then(Value::as_u64),
@@ -234,6 +241,128 @@ fn monitor_once_returns_one_sample() -> Result<()> {
     assert!(
         json.pointer("/pressure_percent/cpu")
             .is_some_and(Value::is_null)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn monitor_once_delivers_herdr_updates_and_reports_delivery_failures() -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    let herdr = sandbox.path().join("herdr");
+    let log = sandbox.path().join("herdr.argv");
+    // NULs preserve argument boundaries, including the spaces in the notification body.
+    fs::write(
+        &herdr,
+        r#"#!/bin/sh
+{
+    printf '%s\000' "$@"
+    printf '\n'
+} >> herdr.argv
+exit "$HERDR_TEST_EXIT"
+"#,
+    )?;
+    fs::set_permissions(&herdr, fs::Permissions::from_mode(0o700))?;
+
+    for exit_code in ["0", "1"] {
+        fs::write(&log, "")?;
+        let output = command(&sandbox)
+            .env("PATH", sandbox.path())
+            .env("HERDR_TEST_EXIT", exit_code)
+            .args([
+                "monitor",
+                "--once",
+                "--disk-threshold",
+                "1",
+                "--herdr-machine",
+                "build",
+                "--herdr-workspace",
+                "w1",
+                "--json",
+            ])
+            .output()?;
+        let sample = versioned_output(&output)?;
+        let disk = sample
+            .pointer("/pressure_percent/disk")
+            .and_then(Value::as_u64)
+            .context("missing disk pressure")?;
+        let alerts = sample
+            .pointer("/alerts")
+            .and_then(Value::as_array)
+            .context("missing monitor alerts")?;
+        assert!(
+            alerts.iter().any(|alert| {
+                alert.pointer("/metric").and_then(Value::as_str) == Some("disk")
+                    && alert.pointer("/percent").and_then(Value::as_u64) == Some(disk)
+                    && alert.pointer("/threshold_percent").and_then(Value::as_u64) == Some(1)
+            }),
+            "missing disk alert in {sample}"
+        );
+
+        verify_herdr_calls(&fs::read_to_string(&log)?, disk)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        if exit_code == "0" {
+            assert!(stderr.is_empty(), "{stderr}");
+        } else {
+            assert_eq!(
+                stderr
+                    .lines()
+                    .filter(|line| line.starts_with("sshpod:health: Herdr CLI failed"))
+                    .count(),
+                2,
+                "{stderr}",
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_herdr_calls(argv: &str, disk: u64) -> Result<()> {
+    let calls: Vec<Vec<_>> = argv
+        .lines()
+        .map(|call| call.split_terminator('\0').collect())
+        .collect();
+    let [metadata, notification] = calls.as_slice() else {
+        bail!("expected two Herdr invocations, got {calls:?}");
+    };
+    assert!(
+        metadata.starts_with(&[
+            "--machine",
+            "build",
+            "workspace",
+            "report-metadata",
+            "w1",
+            "--source",
+            "sshpod:health",
+        ]),
+        "{metadata:?}"
+    );
+    let token = format!("sshpod_disk={disk}%");
+    assert!(
+        metadata
+            .windows(2)
+            .any(|args| args == ["--token", token.as_str()]),
+        "{metadata:?}"
+    );
+
+    assert!(
+        notification.starts_with(&["--machine", "build", "notification", "show"]),
+        "{notification:?}"
+    );
+    assert!(
+        notification
+            .windows(2)
+            .any(|args| args == ["--sound", "none"]),
+        "{notification:?}"
+    );
+    let disk_alert = format!("disk {disk}% (threshold 1%)");
+    assert!(
+        notification.windows(2).any(|args| {
+            matches!(args, ["--body", body]
+                if body.starts_with("sshpod:health") && body.contains(&disk_alert))
+        }),
+        "{notification:?}"
     );
     Ok(())
 }
