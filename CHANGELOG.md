@@ -1,4 +1,4 @@
-## Unreleased
+## [0.1.1] - 2026-12-16
 
 - Finish the SFTP channel with an exit status so OpenSSH `scp` transfers exit successfully.
 - Negotiate hybrid ML-KEM key exchange with modern OpenSSH clients.
