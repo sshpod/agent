@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+  security:
+    uses: ./.github/workflows/security-audit.yml
+  coverage:
+    uses: ./.github/workflows/coverage.yml
+    secrets: inherit
+  build:
+    needs: test
+    uses: ./.github/workflows/build.yml
+  ci-ok:
+    name: CI OK
+    if: always()
+    needs: [test, security, coverage, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful tests, dependency checks, coverage, and builds
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"

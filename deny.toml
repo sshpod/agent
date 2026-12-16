@@ -1,0 +1,23 @@
+[advisories]
+ignore = []
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# These locked transitive versions come from dependencies on different API generations.
+skip = [
+    { crate = "getrandom@0.2.17", reason = "ring 0.17 uses getrandom 0.2" },
+    { crate = "syn@2.0.119", reason = "russh and its derive dependencies still use syn 2" },
+    { crate = "windows-link@0.2.1", reason = "Transitive Windows dependencies still use windows-link 0.2" },
+    { crate = "windows-sys@0.52.0", reason = "ring 0.17 uses windows-sys 0.52" },
+    { crate = "windows-sys@0.61.2", reason = "Transitive Windows dependencies still use windows-sys 0.61" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

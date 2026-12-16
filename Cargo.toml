@@ -1,0 +1,72 @@
+[package]
+name = "sshpod-agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "BSD-3-Clause"
+authors = ["Nicolas Embriz <nbari@tequila.io>"]
+description = "Optional workspace agent for sshpod (observability, Herdr integration, and embedded OpenSSH stdio fallback)"
+repository = "https://github.com/sshpod/agent"
+documentation = "https://github.com/sshpod/agent#readme"
+readme = "README.md"
+keywords = ["sshpod", "ssh", "containers", "podman", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [".github/**", "docs/**"]
+
+[[bin]]
+name = "sshpod-agent"
+path = "src/bin/sshpod-agent.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+clap = "4.6"
+jiff = { version = "1", default-features = false, features = ["std"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-gcm", "kex-ecdh", "key-ecdsa", "key-rsa"] }
+russh-sftp = { version = "4", default-features = false, features = ["raw-string"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "sys_rng"] }
+zeroize = "1"
+pty-process = { version = "0.5", default-features = false, features = ["async"] }
+rustix = { version = "1", default-features = false, features = ["fs", "process", "std", "termios"] }
+[lints.rust]
+warnings = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+# Allow unstable/opinionated lints (lower priority so individual lints can override)
+nursery = { level = "allow", priority = -1 }
+
+# Enforce pedantic lints
+pedantic = "deny"
+
+# Core lint groups
+all = "deny"
+correctness = "deny"
+suspicious = "deny"
+perf = "deny"
+complexity = "deny"
+
+# Safety-critical lints
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+await_holding_lock = "deny"
+
+# Performance + memory reliability
+needless_borrow = "deny"
+needless_collect = "deny"
+large_stack_arrays = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

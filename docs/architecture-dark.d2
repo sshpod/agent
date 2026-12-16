@@ -1,0 +1,136 @@
+# Dark-mode palette override for docs/architecture.d2
+# Render with:
+#   d2 --layout dagre --pad 24 --theme 200 docs/architecture-dark.d2 docs/architecture-dark.svg
+...@architecture.d2
+
+classes: {
+  group: {
+    style: {
+      fill: "#0F172A"
+      stroke: "#334155"
+      stroke-width: 2
+      font-color: "#F1F5F9"
+      border-radius: 14
+      bold: true
+      font-size: 18
+    }
+  }
+  group-accent: {
+    style: {
+      fill: "#111C30"
+      stroke: "#3B6496"
+      stroke-width: 2
+      font-color: "#F1F5F9"
+      border-radius: 14
+      bold: true
+      font-size: 18
+    }
+  }
+  cli: {
+    style: {
+      fill: "#0B6FD1"
+      stroke: "#6FB6FF"
+      stroke-width: 2
+      font-color: "#FFFFFF"
+      border-radius: 12
+      bold: true
+      font-size: 16
+    }
+  }
+  config: {
+    style: {
+      fill: "#1E293B"
+      stroke: "#475569"
+      stroke-width: 2
+      font-color: "#CBD5E1"
+      border-radius: 10
+      font-size: 15
+    }
+  }
+  provider: {
+    style: {
+      fill: "#0F2B47"
+      stroke: "#6FB6FF"
+      stroke-width: 2
+      font-color: "#EDF4FF"
+      border-radius: 12
+      bold: true
+      font-size: 16
+    }
+  }
+  agent: {
+    style: {
+      fill: "#12352C"
+      stroke: "#4FB896"
+      stroke-width: 2
+      font-color: "#E6F7EF"
+      border-radius: 10
+      bold: true
+      font-size: 15
+    }
+  }
+  telemetry: {
+    style: {
+      fill: "#1E1B4B"
+      stroke: "#818CF8"
+      stroke-width: 2
+      font-color: "#E0E7FF"
+      border-radius: 10
+      bold: true
+      font-size: 15
+    }
+  }
+  state: {
+    style: {
+      fill: "#3B2810"
+      stroke: "#F59E0B"
+      stroke-width: 2
+      font-color: "#FDE68A"
+      border-radius: 10
+      font-size: 14
+    }
+  }
+  primary-edge: {
+    style: {
+      stroke: "#6FB6FF"
+      stroke-width: 2
+      font-color: "#CBD5E1"
+      font-size: 14
+    }
+  }
+  ssh-edge: {
+    style: {
+      stroke: "#4FB896"
+      stroke-width: 3
+      font-color: "#99F6E4"
+      font-size: 14
+      bold: true
+    }
+  }
+  telemetry-edge: {
+    style: {
+      stroke: "#818CF8"
+      stroke-width: 2
+      font-color: "#C7D2FE"
+      font-size: 14
+    }
+  }
+  subtle-edge: {
+    style: {
+      stroke: "#F59E0B"
+      stroke-width: 2
+      stroke-dash: 4
+      font-color: "#FCD34D"
+      font-size: 13
+    }
+  }
+  dashed-edge: {
+    style: {
+      stroke: "#94A3B8"
+      stroke-width: 2
+      stroke-dash: 5
+      font-color: "#94A3B8"
+      font-size: 13
+    }
+  }
+}
