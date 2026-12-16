@@ -15,10 +15,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use russh::{
-    Channel, ChannelId,
-    server::{Handle as SessionHandle, Msg},
-};
+use russh::{Channel, server::Msg};
 use russh_sftp::{
     protocol::{
         Attrs, Data, File as NameEntry, FileAttributes, Handle, Name, OpenFlags, SftpHandle,
@@ -27,6 +24,7 @@ use russh_sftp::{
     server::{self, Handler, StatusReply},
 };
 use rustix::fs::{self as fs_at, AtFlags, CWD, Dir, Mode, OFlags, Timespec, Timestamps};
+use tokio::io::{self as async_io, AsyncWriteExt};
 
 const MAX_HANDLES: usize = 64;
 const MAX_READ: u32 = 64 * 1024;
@@ -44,39 +42,42 @@ struct Filesystem {
     home: PathBuf,
     handles: HashMap<[u8; 8], OpenHandle>,
     next: u64,
-    session: SessionHandle,
-    channel: ChannelId,
 }
 
-pub(super) async fn serve(channel: Channel<Msg>, session: SessionHandle, home: PathBuf) {
-    let channel_id = channel.id();
+pub(super) async fn serve(channel: Channel<Msg>, home: PathBuf) {
+    // russh-sftp runs in a detached task. Its stream can finish without
+    // closing the SSH channel, which still needs to send the exit status.
+    let (stream, relay) = async_io::duplex(MAX_READ as usize);
     server::run(
-        channel.into_stream(),
+        stream,
         Filesystem {
             home,
             handles: HashMap::new(),
             next: 0,
-            session,
-            channel: channel_id,
         },
     )
     .await;
-}
 
-impl Drop for Filesystem {
-    fn drop(&mut self) {
-        // russh-sftp owns the stream in its own task and drops this handler
-        // after EOF. Close the SSH channel when that task releases it.
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let session = self.session.clone();
-            let channel = self.channel;
-            runtime.spawn(async move {
-                let _ = session.exit_status_request(channel, 0).await;
-                let _ = session.eof(channel).await;
-                let _ = session.close(channel).await;
-            });
-        }
+    let (mut reader, writer) = channel.split();
+    let (mut replies, mut requests) = async_io::split(relay);
+    let receive = async move {
+        let _ = async_io::copy(&mut reader.make_reader(), &mut requests).await;
+        let _ = requests.shutdown().await;
+    };
+    let mut output = writer.make_writer();
+    let send = async_io::copy(&mut replies, &mut output);
+    tokio::pin!(send);
+    let result = tokio::select! {
+        result = &mut send => result,
+        () = receive => send.await,
+    };
+    // Reply EOF means russh-sftp has dropped its stream and all replies
+    // have been forwarded. Only now finish the SSH channel.
+    if result.is_ok() {
+        let _ = writer.exit_status(0).await;
+        let _ = writer.eof().await;
     }
+    let _ = writer.close().await;
 }
 
 impl Filesystem {

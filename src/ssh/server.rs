@@ -14,7 +14,6 @@ use tokio::task::JoinHandle;
 use super::{
     forward,
     session::{self, Account, SessionChannel},
-    sftp,
 };
 
 const MAX_CHANNELS: usize = 32;
@@ -295,24 +294,20 @@ impl Handler for Connection {
         ready(result)
     }
 
-    async fn subsystem_request(
+    fn subsystem_request(
         &mut self,
         id: ChannelId,
         name: &str,
         session: &mut Session,
-    ) -> Result<(), Self::Error> {
-        self.setup_request(id, session)?;
-        if name == "sftp"
-            && let Some(pending) = self
-                .sessions
-                .get_mut(&id)
-                .and_then(|state| state.pending.take())
-        {
-            session.channel_success(id)?;
-            sftp::serve(pending.channel, session.handle(), self.account.home.clone()).await;
-            return Ok(());
-        }
-        session.channel_failure(id)
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        ready(self.setup_request(id, session).and_then(|()| {
+            let accepted = name == "sftp"
+                && self
+                    .sessions
+                    .get_mut(&id)
+                    .is_some_and(|state| state.start_sftp(&self.account));
+            Self::setup_reply(session, id, accepted)
+        }))
     }
 
     async fn channel_open_direct_tcpip(

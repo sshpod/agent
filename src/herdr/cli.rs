@@ -1,10 +1,10 @@
 use std::{
     process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+use tokio::{process::Child, time::timeout};
 
 use super::{
     Machine, SOURCE, Workspace,
@@ -76,29 +76,50 @@ pub(crate) fn metadata(
     command
 }
 
-pub(crate) fn run(mut command: Command) -> Result<()> {
-    const TIMEOUT: Duration = Duration::from_secs(10);
-    let mut child = command.spawn().context("could not start Herdr CLI")?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                ensure!(status.success(), "Herdr CLI failed with {status}");
-                return Ok(());
-            }
-            Ok(None) if start.elapsed() < TIMEOUT => thread::sleep(Duration::from_millis(25)),
-            result => {
-                // Always reap the direct subprocess after a wait failure or deadline.
-                let kill = child.kill();
-                let status = child.wait().context("could not reap Herdr CLI")?;
-                result.context("could not wait for Herdr CLI")?;
-                if kill.is_err() && status.success() {
-                    return Ok(());
-                }
-                bail!("Herdr CLI exceeded its 10-second deadline ({status})");
-            }
-        }
+#[derive(Default)]
+pub(crate) struct Runner {
+    // Retain the child if the monitor cancels a publish while waiting for it.
+    child: Option<Child>,
+}
+
+impl Runner {
+    pub(crate) async fn run(&mut self, command: Command) -> Result<()> {
+        let child = tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .spawn()
+            .context("could not start Herdr CLI")?;
+        let child = self.child.insert(child);
+        let result = timeout(Duration::from_secs(10), child.wait()).await;
+        let cleanup = if matches!(result, Ok(Ok(_))) {
+            Ok(())
+        } else {
+            // Keep the child available to shutdown if a signal interrupts this wait.
+            stop_child(child).await
+        };
+        self.child = None;
+        cleanup?;
+        let status = result
+            .context("Herdr CLI exceeded its 10-second deadline")?
+            .context("could not wait for Herdr CLI")?;
+        ensure!(status.success(), "Herdr CLI failed with {status}");
+        Ok(())
     }
+
+    pub(crate) async fn stop(&mut self) -> Result<()> {
+        if let Some(mut child) = self.child.take() {
+            stop_child(&mut child).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn stop_child(child: &mut Child) -> Result<()> {
+    let kill = child.start_kill();
+    if let Err(error) = child.wait().await {
+        kill.context("could not stop Herdr CLI")?;
+        return Err(error).context("could not reap Herdr CLI");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

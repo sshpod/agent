@@ -104,8 +104,6 @@ impl Fixture {
             "ServerAliveInterval=2",
             "-o",
             "ServerAliveCountMax=2",
-            "-o",
-            "LogLevel=ERROR",
             "-i",
             identity,
         ]);
@@ -114,7 +112,7 @@ impl Fixture {
 
     fn ssh(&self, identity: &str, strict: bool, user: &str) -> Command {
         let mut command = self.client("ssh", identity, strict);
-        command.args(["-l", user]);
+        command.args(["-o", "LogLevel=ERROR", "-l", user]);
         command
     }
 }
@@ -182,6 +180,54 @@ fn exec_and_persistent_host_key() -> Result<()> {
         .as_bytes()
     );
     assert_eq!(fs::read(&host_key)?, pem);
+    Ok(())
+}
+
+#[test]
+fn ssh_connects_without_post_quantum_warning() -> Result<()> {
+    let Some(fixture) = Fixture::new()? else {
+        return Ok(());
+    };
+    succeeded(
+        &fixture
+            .client("ssh", "authorized", false)
+            .args(["-l", &fixture.username, DESTINATION, "true"])
+            .output()?,
+    )?;
+
+    let output = fixture
+        .client("ssh", "authorized", true)
+        .args(["-l", &fixture.username, DESTINATION, "printf connected"])
+        .output()?;
+    succeeded(&output)?;
+    assert_eq!(output.stdout, b"connected");
+    ensure!(
+        output.stderr.is_empty(),
+        "SSH wrote to stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let kex = Command::new("ssh").args(["-Q", "kex"]).output()?;
+    succeeded(&kex)?;
+    let mlkem = "mlkem768x25519-sha256";
+    if String::from_utf8(kex.stdout)?
+        .lines()
+        .any(|name| name == mlkem)
+    {
+        let output = fixture
+            .client("ssh", "authorized", true)
+            .args([
+                "-o",
+                &format!("KexAlgorithms={mlkem}"),
+                "-l",
+                &fixture.username,
+                DESTINATION,
+                "true",
+            ])
+            .output()?;
+        succeeded(&output)?;
+        assert_eq!(output.stderr, b"");
+    }
     Ok(())
 }
 
@@ -303,6 +349,41 @@ fn sftp_round_trip() -> Result<()> {
     succeeded(&output)?;
     assert_eq!(fs::read(fixture.path().join("download.bin"))?, sample);
     assert!(!fixture.path().join("transfers").exists());
+    Ok(())
+}
+
+#[test]
+fn scp_upload_download_and_overwrite() -> Result<()> {
+    if !available("scp", "-?")? {
+        eprintln!("Skipping scp integration test because scp is unavailable");
+        return Ok(());
+    }
+    let Some(fixture) = Fixture::new()? else {
+        return Ok(());
+    };
+    let remote = format!("{}@{DESTINATION}:workspace/remote.bin", fixture.username);
+    let upload = fixture.path().join("upload.bin");
+    let stored = fixture.path().join("workspace/remote.bin");
+    let download = fixture.path().join("download.bin");
+    let copy = |from: &str, to: &str| -> Result<()> {
+        let output = fixture
+            .client("scp", "authorized", false)
+            .args([from, to])
+            .output()?;
+        succeeded(&output)
+    };
+
+    let bytes = b"some\0binary\xffbytes\r\n".repeat(10_000);
+    fs::write(&upload, &bytes)?;
+    copy("upload.bin", &remote)?;
+    assert_eq!(fs::read(&stored)?, bytes);
+    copy(&remote, "download.bin")?;
+    assert_eq!(fs::read(&download)?, bytes);
+
+    let replacement = b"shorter\0replacement";
+    fs::write(&upload, replacement)?;
+    copy("upload.bin", &remote)?;
+    assert_eq!(fs::read(&stored)?, replacement);
     Ok(())
 }
 

@@ -3,12 +3,23 @@ mod support;
 use std::process::{Command, Output};
 
 #[cfg(unix)]
-use std::fs;
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    process::Stdio,
+    thread,
+    time::{Duration, Instant},
+};
 
 #[cfg(unix)]
 use rand::{SeedableRng, rngs::StdRng};
 #[cfg(unix)]
 use russh::keys::{Algorithm, PrivateKey, ssh_key::LineEnding};
+#[cfg(unix)]
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, kill_process, test_kill_process},
+};
 
 use anyhow::{Result, ensure};
 use serde_json::Value;
@@ -16,7 +27,10 @@ use serde_json::Value;
 use self::support::Sandbox;
 
 fn command(sandbox: &Sandbox) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sshpod-agent"));
+    workspace_command(Command::new(env!("CARGO_BIN_EXE_sshpod-agent")), sandbox)
+}
+
+fn workspace_command(mut command: Command, sandbox: &Sandbox) -> Command {
     command
         .env_clear()
         .env("HOME", sandbox.path())
@@ -222,6 +236,106 @@ fn monitor_once_returns_one_sample() -> Result<()> {
             .is_some_and(Value::is_null)
     );
     Ok(())
+}
+
+#[cfg(unix)]
+fn monitor_stops_on_signal(signal: Signal, with_herdr: bool) -> Result<()> {
+    let sandbox = Sandbox::new()?;
+    let mut shell = Command::new("/bin/sh");
+    // A shell can launch a background job with SIGINT ignored across exec.
+    shell.args([
+        "-c",
+        "trap '' INT; exec \"$@\"",
+        "monitor-signal-test",
+        env!("CARGO_BIN_EXE_sshpod-agent"),
+    ]);
+    let mut command = workspace_command(shell, &sandbox);
+    let stdout = sandbox.path().join("stdout");
+    let stderr = sandbox.path().join("stderr");
+    let pid_file = sandbox.path().join("herdr.pid");
+    command
+        .args(["monitor", "--interval", "30", "--json"])
+        .stdout(fs::File::create(&stdout)?)
+        .stderr(fs::File::create(&stderr)?);
+    if with_herdr {
+        let herdr = sandbox.path().join("herdr");
+        fs::write(
+            &herdr,
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > herdr.pid\nexec /bin/sleep 30\n",
+        )?;
+        fs::set_permissions(&herdr, fs::Permissions::from_mode(0o700))?;
+        command
+            .env("PATH", sandbox.path())
+            .args(["--herdr-workspace", "demo"]);
+    }
+
+    let mut child = command.stdin(Stdio::null()).spawn()?;
+    let mut herdr_pid = None;
+    let result = (|| {
+        let ready_by = Instant::now() + Duration::from_secs(5);
+        loop {
+            if with_herdr {
+                herdr_pid = fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|value| value.trim().parse().ok())
+                    .and_then(Pid::from_raw);
+            }
+            if (!with_herdr || herdr_pid.is_some()) && fs::read(&stdout)?.ends_with(b"\n") {
+                break;
+            }
+            ensure!(
+                Instant::now() < ready_by && child.try_wait()?.is_none(),
+                "monitor did not become ready"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        kill_process(Pid::from_child(&child), signal)?;
+        let status = loop {
+            ensure!(Instant::now() < deadline, "monitor ignored {signal:?}");
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        let output = Output {
+            status,
+            stdout: fs::read(&stdout)?,
+            stderr: fs::read(&stderr)?,
+        };
+        json_output(&output)?;
+        if let Some(pid) = herdr_pid {
+            ensure!(
+                test_kill_process(pid) == Err(Errno::SRCH),
+                "Herdr subprocess was not killed and reaped"
+            );
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        if let Some(pid) = herdr_pid {
+            let _ = kill_process(pid, Signal::KILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+#[cfg(unix)]
+#[test]
+fn monitor_shuts_down_on_sigterm() -> Result<()> {
+    monitor_stops_on_signal(Signal::TERM, false)?;
+    monitor_stops_on_signal(Signal::TERM, true)
+}
+
+#[cfg(unix)]
+#[test]
+fn monitor_shuts_down_on_sigint() -> Result<()> {
+    monitor_stops_on_signal(Signal::INT, false)?;
+    monitor_stops_on_signal(Signal::INT, true)
 }
 
 #[test]

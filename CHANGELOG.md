@@ -1,3 +1,10 @@
+## Unreleased
+
+- Finish the SFTP channel with an exit status so OpenSSH `scp` transfers exit successfully.
+- Negotiate hybrid ML-KEM key exchange with modern OpenSSH clients.
+- Use the account's login shell from `/etc/passwd` when `$SHELL` is unset or invalid.
+- Stop `monitor` cleanly on SIGINT and SIGTERM and reap any active Herdr subprocess.
+
 ## [0.1.0] - 2026-12-16
 
 - Add `status` for workspace identity, cgroup v2 CPU and memory counters, and filesystem space and inode usage.

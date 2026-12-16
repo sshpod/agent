@@ -2,7 +2,6 @@
 
 use std::{
     io::{self, Write},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -43,6 +42,40 @@ struct Sample<'a, 'b> {
 /// # Errors
 /// Returns an error for invalid workspace identity or failed output.
 pub fn execute(options: &Options) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let mut herdr = cli::Runner::default();
+        let result = tokio::select! {
+            biased;
+            result = shutdown() => result,
+            result = monitor(options, &mut herdr) => result,
+        };
+        herdr.stop().await?;
+        result
+    })
+}
+
+#[cfg(unix)]
+async fn shutdown() -> Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        _ = interrupt.recv() => {},
+        _ = terminate.recv() => {},
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn shutdown() -> Result<()> {
+    std::future::pending().await
+}
+
+async fn monitor(options: &Options, herdr: &mut cli::Runner) -> Result<()> {
     let workspace = Identity::read()?;
     let mut evaluator = Evaluator::default();
     let start = Instant::now();
@@ -64,12 +97,12 @@ pub fn execute(options: &Options) -> Result<()> {
             now.duration_since(start),
         );
         present(&snapshot, &pressure, &alerts, options.json)?;
-        publish(options, &pressure, &alerts)?;
+        publish(herdr, options, &pressure, &alerts).await?;
         if options.once {
             return Ok(());
         }
         previous = snapshot.cpu.map(|cpu| (now, cpu));
-        thread::sleep(options.interval.saturating_sub(now.elapsed()));
+        tokio::time::sleep(options.interval.saturating_sub(now.elapsed())).await;
     }
 }
 
@@ -110,19 +143,32 @@ fn present(
     Ok(())
 }
 
-fn publish(options: &Options, pressure: &Pressure, alerts: &[Alert]) -> io::Result<()> {
+async fn publish(
+    herdr: &mut cli::Runner,
+    options: &Options,
+    pressure: &Pressure,
+    alerts: &[Alert],
+) -> io::Result<()> {
     let target = &options.target;
     if let Some(workspace) = &target.workspace {
         let ttl_ms = options.interval.as_secs().saturating_mul(3_000).max(30_000);
-        report(cli::run(cli::metadata(
-            target.machine.as_ref(),
-            workspace,
-            pressure,
-            ttl_ms,
-        )))?;
+        report(
+            herdr
+                .run(cli::metadata(
+                    target.machine.as_ref(),
+                    workspace,
+                    pressure,
+                    ttl_ms,
+                ))
+                .await,
+        )?;
     }
     if !alerts.is_empty() && (target.machine.is_some() || target.workspace.is_some()) {
-        report(cli::run(cli::notification(target.machine.as_ref(), alerts)))?;
+        report(
+            herdr
+                .run(cli::notification(target.machine.as_ref(), alerts))
+                .await,
+        )?;
     }
     Ok(())
 }

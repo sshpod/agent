@@ -7,7 +7,7 @@ use std::{
         fd::OwnedFd,
         unix::{ffi::OsStrExt, process::ExitStatusExt},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
 };
 
@@ -24,7 +24,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use super::forward::Agent;
+use super::{forward::Agent, sftp};
 use crate::identity::{Identity, validate_path};
 
 pub(super) struct Account {
@@ -38,27 +38,15 @@ impl Account {
     pub(super) fn read(home: PathBuf) -> Result<Self> {
         let uid = rustix::process::geteuid().as_raw();
         let passwd = std::fs::read_to_string("/etc/passwd").context("read /etc/passwd")?;
-        let name = passwd
-            .lines()
-            .find_map(|line| {
-                let mut fields = line.split(':');
-                let user = fields.next()?;
-                let entry_uid = fields.nth(1)?.parse::<u32>().ok()?;
-                (entry_uid == uid && !user.is_empty() && !user.chars().any(char::is_control))
-                    .then(|| user.to_owned())
-            })
-            .context("effective user has no account in /etc/passwd")?;
-        let shell = env::var_os("SHELL")
-            .map(PathBuf::from)
-            .filter(|path| {
-                validate_path(path, "SHELL").is_ok()
-                    && path.is_file()
-                    && fs::access(path, Access::EXEC_OK).is_ok()
-            })
-            .unwrap_or_else(|| PathBuf::from("/bin/sh"));
+        let (name, login_shell) =
+            passwd_account(&passwd, uid).context("effective user has no account in /etc/passwd")?;
+        let env_shell = env::var_os("SHELL");
+        let shell = resolve_shell(env_shell.as_deref(), login_shell, |path| {
+            path.is_file() && fs::access(path, Access::EXEC_OK).is_ok()
+        });
         let identity = Identity::for_ssh(&home)?;
         Ok(Self {
-            name,
+            name: name.to_owned(),
             home,
             shell,
             identity,
@@ -104,6 +92,41 @@ impl Account {
         }
         command
     }
+}
+
+fn passwd_account(passwd: &str, uid: u32) -> Option<(&str, &str)> {
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let entry_uid = fields.nth(1)?.parse::<u32>().ok()?;
+        let shell = fields.nth(3)?;
+        (entry_uid == uid
+            && fields.next().is_none()
+            && !name.is_empty()
+            && !name.chars().any(char::is_control))
+        .then_some((name, shell))
+    })
+}
+
+fn resolve_shell(
+    env_shell: Option<&OsStr>,
+    login_shell: &str,
+    executable: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let valid = |path: &Path| validate_path(path, "SHELL").is_ok() && executable(path);
+    env_shell
+        .map(Path::new)
+        .filter(|path| valid(path))
+        .or_else(|| {
+            let path = Path::new(login_shell);
+            let disabled = matches!(
+                path.file_name().and_then(OsStr::to_str),
+                Some("nologin" | "false")
+            );
+            (!disabled && valid(path)).then_some(path)
+        })
+        .unwrap_or_else(|| Path::new("/bin/sh"))
+        .to_owned()
 }
 
 pub(super) struct SessionChannel {
@@ -204,6 +227,17 @@ impl SessionChannel {
             resize,
         });
         Ok(true)
+    }
+
+    pub(super) fn start_sftp(&mut self, account: &Account) -> bool {
+        let Some(request) = self.pending.take() else {
+            return false;
+        };
+        self.running = Some(Running {
+            task: tokio::spawn(sftp::serve(request.channel, account.home.clone())),
+            resize: None,
+        });
+        true
     }
 
     pub(super) fn resize(&self, size: Winsize) -> io::Result<()> {
@@ -355,4 +389,52 @@ async fn terminal_input(
         }
     }
     while reader.wait().await.is_some() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwd_parser_selects_a_well_formed_entry_by_uid() {
+        let passwd = concat!(
+            "wrong-uid:x:999:1000::/home/other:/bin/false\n",
+            "no-shell-field:x:1000:1000::/home/bad\n",
+            "bad\tname:x:1000:1000::/home/bad:/bin/sh\n",
+            "developer:x:1000:1000:Name:/home/developer:/bin/zsh\n",
+            "empty-shell:x:1001:1001::/home/developer:\n",
+        );
+        assert_eq!(
+            passwd_account(passwd, 1000),
+            Some(("developer", "/bin/zsh"))
+        );
+        assert_eq!(passwd_account(passwd, 1001), Some(("empty-shell", "")));
+        assert_eq!(passwd_account(passwd, 1002), None);
+    }
+
+    #[test]
+    fn shell_resolution_prefers_a_valid_environment_shell() {
+        let executable = |path: &Path| path != Path::new("/bin/nonexecutable");
+        assert_eq!(
+            resolve_shell(Some(OsStr::new("/bin/bash")), "/bin/zsh", executable),
+            Path::new("/bin/bash")
+        );
+        for shell in [None, Some("relative"), Some("/bin/nonexecutable")] {
+            assert_eq!(
+                resolve_shell(shell.map(OsStr::new), "/bin/zsh", executable),
+                Path::new("/bin/zsh")
+            );
+        }
+    }
+
+    #[test]
+    fn shell_resolution_falls_back_when_passwd_shell_is_unusable() {
+        for shell in ["", "bin/zsh", "/usr/sbin/nologin", "/bin/false"] {
+            assert_eq!(resolve_shell(None, shell, |_| true), Path::new("/bin/sh"));
+        }
+        assert_eq!(
+            resolve_shell(None, "/bin/zsh", |_| false),
+            Path::new("/bin/sh")
+        );
+    }
 }
