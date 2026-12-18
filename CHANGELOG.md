@@ -1,4 +1,4 @@
-## Unreleased
+## [0.1.3] - 2026-12-18
 
 - Use the cgroup v2 memory working set for display and pressure alerts. Include
   the inactive file cache counter in JSON.
