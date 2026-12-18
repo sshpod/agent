@@ -54,10 +54,7 @@ impl Pressure {
     pub(crate) fn sample(snapshot: &Snapshot<'_>, cpu: Option<u64>) -> Self {
         Self {
             memory: snapshot.memory.as_ref().and_then(|memory| {
-                percent(
-                    u128::from(memory.current_bytes),
-                    u128::from(memory.max_bytes?),
-                )
+                percent(u128::from(memory.working_set()?), u128::from(memory.max?))
             }),
             cpu,
             disk: snapshot.disk.as_ref().and_then(|disk| disk.bytes.percent()),

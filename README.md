@@ -82,7 +82,11 @@ The collector looks for the unified hierarchy at `/sys/fs/cgroup`
 `pressure_percent`, and `alerts`:
 
 - **CPU pressure** requires two samples with a stable finite quota.
-- **Memory pressure** requires a finite nonzero `memory.max`.
+- **Memory pressure** uses the working set (`memory.current - inactive_file`,
+  floored at zero) and requires a finite nonzero `memory.max`. Text displays
+  the working set. JSON retains `current_bytes`, `max_bytes`, and the raw
+  `inactive_file_bytes` counter. When the latter is unavailable, memory
+  pressure is unavailable.
 - **Disk and inode pressure** use occupied space as a percentage of occupied
   plus available capacity.
 - **Alert policy:** thresholds default to `90%` (`--memory-threshold`,

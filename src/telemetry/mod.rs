@@ -71,9 +71,13 @@ impl fmt::Display for Snapshot<'_> {
         writeln!(f, "Workspace {}", self.workspace.workspace_folder.display())?;
         if let Some(memory) = &self.memory {
             let limit = memory
-                .max_bytes
+                .max
                 .map_or_else(|| "max".into(), |max| max.to_string());
-            writeln!(f, "Memory {} / {} bytes", memory.current_bytes, limit)?;
+            let usage = memory.working_set().map_or_else(
+                || "working set unavailable".into(),
+                |bytes| format!("{bytes} bytes working set"),
+            );
+            writeln!(f, "Memory {usage} / {limit} bytes limit")?;
         }
         if let Some(cpu) = &self.cpu {
             let quota = cpu
@@ -136,6 +140,52 @@ pub(crate) fn cpu_percent(previous: &Cpu, current: &Cpu, elapsed: Duration) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_heavy_snapshot_does_not_trigger_a_memory_alert() -> anyhow::Result<()> {
+        use crate::herdr::alerts::{Evaluator, Pressure, Thresholds};
+
+        let identity = Identity::read()?;
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cgroup");
+        let mut memory = cgroup::memory(&fixture)?;
+        memory.max = Some(2 * 1024 * 1024 * 1024);
+        let snapshot = Snapshot {
+            schema_version: SCHEMA_VERSION,
+            captured_at: String::new(),
+            workspace: &identity,
+            memory: Some(memory),
+            cpu: None,
+            disk: None,
+            issues: Vec::new(),
+        };
+        let pressure = Pressure::sample(&snapshot, None);
+        assert_eq!(pressure.memory, Some(22));
+        let thresholds = Thresholds {
+            memory: 40,
+            cpu: 90,
+            disk: 90,
+            inodes: 90,
+        };
+        assert!(
+            Evaluator::default()
+                .observe(&pressure, &thresholds, true, Duration::ZERO)
+                .is_empty()
+        );
+        let json = serde_json::to_value(&snapshot)?;
+        assert_eq!(
+            json.pointer("/memory/current_bytes")
+                .and_then(serde_json::Value::as_u64),
+            Some(1_793_148_846)
+        );
+        assert_eq!(
+            json.pointer("/memory/inactive_file_bytes")
+                .and_then(serde_json::Value::as_u64),
+            Some(1_299_227_607)
+        );
+        assert!(snapshot.to_string().contains("493921239 bytes working set"));
+        Ok(())
+    }
 
     #[test]
     fn cpu_rate_requires_stable_quota_and_counter() {

@@ -1,3 +1,8 @@
+## Unreleased
+
+- Use the cgroup v2 memory working set for display and pressure alerts. Include
+  the inactive file cache counter in JSON.
+
 ## [0.1.2] - 2026-12-16
 
 - Test Herdr metadata and notification delivery, including complete JSON output when delivery fails.

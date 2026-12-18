@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{io::Read, path::PathBuf};
 
 use serde::Serialize;
 
@@ -6,8 +6,18 @@ use super::TelemetryError;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct Memory {
-    pub(crate) current_bytes: u64,
-    pub(crate) max_bytes: Option<u64>,
+    #[serde(rename = "current_bytes")]
+    pub(crate) current: u64,
+    #[serde(rename = "max_bytes")]
+    pub(crate) max: Option<u64>,
+    #[serde(rename = "inactive_file_bytes")]
+    pub(crate) inactive_file: Option<u64>,
+}
+
+impl Memory {
+    pub(crate) fn working_set(&self) -> Option<u64> {
+        Some(self.current.saturating_sub(self.inactive_file?))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -41,23 +51,42 @@ pub(super) fn directory() -> Result<PathBuf, TelemetryError> {
 }
 
 fn read(directory: &std::path::Path, field: &'static str) -> Result<String, TelemetryError> {
-    std::fs::read_to_string(directory.join(field)).map_err(|source| TelemetryError::Io {
-        operation: field,
-        source,
-    })
+    // The kernel reports a small set of fields. Bound reads in case an
+    // unusual mount exposes another kind of file here.
+    const LIMIT: u64 = 64 * 1024;
+    let mut value = String::new();
+    std::fs::File::open(directory.join(field))
+        .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut value))
+        .map_err(|source| TelemetryError::Io {
+            operation: field,
+            source,
+        })?;
+    if value.len() as u64 > LIMIT {
+        return Err(TelemetryError::Malformed(field));
+    }
+    Ok(value)
 }
 
 pub(super) fn memory(directory: &std::path::Path) -> Result<Memory, TelemetryError> {
     Ok(Memory {
-        current_bytes: number(read(directory, "memory.current")?.trim(), "memory.current")?,
-        max_bytes: limit(read(directory, "memory.max")?.trim(), "memory.max")?,
+        current: number(read(directory, "memory.current")?.trim(), "memory.current")?,
+        max: limit(read(directory, "memory.max")?.trim(), "memory.max")?,
+        // Keep the raw charge and limit when this optional stat is unreadable.
+        // Consumers leave working-set pressure unavailable in that case.
+        inactive_file: read(directory, "memory.stat")
+            .and_then(|stats| stat_value(&stats, "inactive_file", "memory.stat inactive_file"))
+            .ok(),
     })
 }
 
 pub(super) fn cpu(directory: &std::path::Path) -> Result<Cpu, TelemetryError> {
     let (quota_usec, period_usec) = cpu_max(&read(directory, "cpu.max")?)?;
     Ok(Cpu {
-        usage: usage(&read(directory, "cpu.stat")?)?,
+        usage: stat_value(
+            &read(directory, "cpu.stat")?,
+            "usage_usec",
+            "cpu.stat usage_usec",
+        )?,
         quota_usec,
         period_usec,
     })
@@ -88,20 +117,19 @@ fn cpu_max(value: &str) -> Result<(Option<u64>, u64), TelemetryError> {
     Ok((quota, period))
 }
 
-fn usage(stats: &str) -> Result<u64, TelemetryError> {
-    const FIELD: &str = "cpu.stat usage_usec";
-    let mut usage = None;
+fn stat_value(stats: &str, key: &str, field: &'static str) -> Result<u64, TelemetryError> {
+    let mut stat = None;
     for line in stats.lines() {
         let mut words = line.split_ascii_whitespace();
-        if words.next() == Some("usage_usec") {
-            let value = words.next().ok_or(TelemetryError::Malformed(FIELD))?;
-            if usage.is_some() || words.next().is_some() {
-                return Err(TelemetryError::Malformed(FIELD));
+        if words.next() == Some(key) {
+            let value = words.next().ok_or(TelemetryError::Malformed(field))?;
+            if stat.is_some() || words.next().is_some() {
+                return Err(TelemetryError::Malformed(field));
             }
-            usage = Some(number(value, FIELD)?);
+            stat = Some(number(value, field)?);
         }
     }
-    usage.ok_or(TelemetryError::Malformed(FIELD))
+    stat.ok_or(TelemetryError::Malformed(field))
 }
 
 #[cfg(test)]
@@ -114,8 +142,10 @@ mod tests {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cgroup");
         let memory = memory(&fixture)?;
         let cpu = cpu(&fixture)?;
-        assert_eq!(memory.current_bytes, 4096);
-        assert_eq!(memory.max_bytes, None);
+        assert_eq!(memory.current, 1_793_148_846);
+        assert_eq!(memory.inactive_file, Some(1_299_227_607));
+        assert_eq!(memory.working_set(), Some(493_921_239));
+        assert_eq!(memory.max, None);
         assert_eq!(cpu.usage, 87);
         assert_eq!(cpu.quota_usec, Some(50000));
         assert_eq!(cpu.period_usec, 100_000);
@@ -131,6 +161,26 @@ mod tests {
     }
 
     #[test]
+    fn missing_invalid_and_racing_cache_samples_keep_the_raw_charge() {
+        for stat in [
+            "",
+            "inactive_file -1",
+            "inactive_file 1 2",
+            "inactive_file 1\ninactive_file 2",
+        ] {
+            assert!(stat_value(stat, "inactive_file", "memory.stat inactive_file").is_err());
+        }
+        let mut memory = Memory {
+            current: 10,
+            max: Some(20),
+            inactive_file: None,
+        };
+        assert_eq!(memory.working_set(), None);
+        memory.inactive_file = Some(11);
+        assert_eq!(memory.working_set(), Some(0));
+    }
+
+    #[test]
     fn rejects_malformed_stats_and_understands_max() -> Result<(), TelemetryError> {
         assert_eq!(cpu_max("max 100000\n")?, (None, 100_000));
         for invalid in ["max", "+5 100000", "0 100", "max 0", "max 50 extra"] {
@@ -142,7 +192,10 @@ mod tests {
             "usage_usec 1 2",
             "usage_usec 1\nusage_usec 2",
         ] {
-            assert!(usage(invalid).is_err(), "{invalid}");
+            assert!(
+                stat_value(invalid, "usage_usec", "cpu.stat usage_usec").is_err(),
+                "{invalid}"
+            );
         }
         assert!(number("18446744073709551616", "memory.current").is_err());
         Ok(())
